@@ -6,6 +6,7 @@ from typing import Callable, Dict, List, Optional
 
 import ansible_runner
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import get_settings
 from app.models.subscription import ProvisioningTask, Subscription
@@ -15,45 +16,59 @@ settings = get_settings()
 
 PROVISIONING_STEPS: List[Dict[str, str]] = [
     {"key": "subscription_creation", "label": "Subscription creation"},
-    {"key": "infrastructure_validation", "label": "Infrastructure validation"},
-    {"key": "namespace_preparation", "label": "Namespace or instance preparation"},
-    {"key": "jenkins_installation", "label": "Jenkins installation"},
-    {"key": "jenkins_plugins", "label": "Jenkins plugin configuration"},
-    {"key": "build_tools", "label": "Build tool configuration"},
-    {"key": "sonarqube_integration", "label": "SonarQube installation and integration"},
-    {"key": "nexus_integration", "label": "Nexus installation and integration"},
-    {"key": "argocd_installation", "label": "Argo CD installation"},
-    {"key": "api_credentials", "label": "API credential configuration"},
-    {"key": "connectivity_validation", "label": "Tool connectivity validation"},
+    {"key": "infrastructure_validation", "label": "Infrastructure & Helm preflight validation"},
+    {"key": "namespace_preparation", "label": "Namespace & CloudNativePG preparation"},
+    {"key": "sonarqube_database", "label": "SonarQube database & Nexus deployment"},
+    {"key": "sonarqube_integration", "label": "SonarQube installation"},
+    {"key": "build_tools", "label": "Harbor registry installation"},
+    {"key": "argocd_installation", "label": "Argo CD GitOps installation"},
+    {"key": "nexus_integration", "label": "Nexus repository rollout"},
+    {"key": "api_credentials", "label": "Service credentials & secret configuration"},
+    {"key": "jenkins_installation", "label": "Jenkins controller, plugins & JCasC installation"},
+    {"key": "connectivity_validation", "label": "Tool connectivity & webhook validation"},
     {"key": "workspace_activation", "label": "Workspace activation"},
 ]
 
-# Maps keywords in Ansible role/task names to platform provisioning step keys
+STEP_ORDER: Dict[str, int] = {item["key"]: idx for idx, item in enumerate(PROVISIONING_STEPS)}
+
+# Ordered from most specific Ansible task phrases in site.yml to general fallbacks
 TASK_TO_STEP_RULES = [
     ("preflight", "infrastructure_validation"),
     ("cluster-info", "infrastructure_validation"),
-    ("helm", "infrastructure_validation"),
-    ("validate", "infrastructure_validation"),
-    ("inventory", "infrastructure_validation"),
-    ("prepare", "namespace_preparation"),
-    ("namespace", "namespace_preparation"),
+    ("helm installation", "infrastructure_validation"),
+    ("helm chart repositories", "infrastructure_validation"),
+    ("helm chart indexes", "infrastructure_validation"),
+    ("bootstrap working directory", "infrastructure_validation"),
+    ("copy bootstrap helper", "infrastructure_validation"),
+    ("prepare isolated tenant namespaces", "namespace_preparation"),
     ("cloudnativepg", "namespace_preparation"),
     ("cnpg", "namespace_preparation"),
+    ("apply sonarqube postgresql", "sonarqube_database"),
+    ("wait for sonarqube postgresql", "sonarqube_database"),
+    ("install sonarqube and harbor", "sonarqube_integration"),
+    ("install argo cd", "argocd_installation"),
+    ("wait for nexus", "nexus_integration"),
+    ("provision and validate", "api_credentials"),
+    ("secret revision", "api_credentials"),
+    ("install jenkins", "jenkins_installation"),
+    ("verify jenkins", "connectivity_validation"),
+    ("export provisioned", "connectivity_validation"),
+    ("fetch bootstrap", "connectivity_validation"),
+    ("clean temporary bootstrap", "connectivity_validation"),
+    # Generic fallbacks for custom playbooks
+    ("validate", "infrastructure_validation"),
+    ("inventory", "infrastructure_validation"),
+    ("namespace", "namespace_preparation"),
     ("quota", "namespace_preparation"),
     ("network", "namespace_preparation"),
-    ("sonar", "sonarqube_integration"),
-    ("postgresql", "sonarqube_integration"),
-    ("nexus", "nexus_integration"),
+    ("postgresql", "sonarqube_database"),
+    ("sonarqube", "sonarqube_integration"),
     ("harbor", "build_tools"),
     ("argocd", "argocd_installation"),
-    ("argo", "argocd_installation"),
-    ("plugin", "jenkins_plugins"),
-    ("jenkins", "jenkins_installation"),
+    ("nexus", "nexus_integration"),
     ("credential", "api_credentials"),
     ("token", "api_credentials"),
-    ("connect", "api_credentials"),
-    ("export", "api_credentials"),
-    ("bootstrap", "api_credentials"),
+    ("jcasc", "jenkins_installation"),
     ("verify", "connectivity_validation"),
 ]
 
@@ -76,11 +91,16 @@ def build_initial_steps() -> List[Dict[str, Optional[str]]]:
 
 
 def map_ansible_task_to_step(task_name: str, play_name: str = "") -> str:
+    # Prefer matching the specific task name before falling back to play name
+    t_lower = (task_name or "").lower()
+    for keyword, step_key in TASK_TO_STEP_RULES:
+        if keyword in t_lower:
+            return step_key
     combined = f"{play_name} {task_name}".lower()
     for keyword, step_key in TASK_TO_STEP_RULES:
         if keyword in combined:
             return step_key
-    return "jenkins_installation"
+    return ""
 
 
 def validate_ansible_configuration() -> Dict[str, str]:
@@ -186,8 +206,9 @@ def run_ansible_provisioning(
     private_data_dir = Path(settings.BOOTSTRAP_OUTPUT_DIR) / "runner" / task.id
     private_data_dir.mkdir(parents=True, exist_ok=True)
 
-    # Mark infrastructure validation running
-    _update_step(db, task, "infrastructure_validation", "Running", "Validating provider Ansible inventory and playbook.")
+    # Mark infrastructure validation running while preflight/Helm tasks start
+    _update_step(db, task, "infrastructure_validation", "Running", "Validating provider cluster access and Helm repositories.")
+    db.commit()
     emit_event({"type": "step", "step": "infrastructure_validation", "status": "Running"})
 
     envvars = {
@@ -215,22 +236,30 @@ def run_ansible_provisioning(
             t_name = event_data.get("name", "")
             play_name = event_data.get("play", "")
             step_key = map_ansible_task_to_step(t_name, play_name)
-            _advance_steps_to(db, task, step_key, f"Executing Ansible task: {sanitize_log_line(t_name)}")
-            emit_event({"type": "step", "step": step_key, "status": "Running", "task": t_name})
+            if step_key:
+                _advance_steps_to(db, task, step_key, f"Executing Ansible task: {sanitize_log_line(t_name)}")
+                emit_event({"type": "step", "step": step_key, "status": "Running", "task": t_name})
+
+        elif ev_type == "runner_item_on_ok":
+            # Track SonarQube -> Harbor progression inside the looped Helm install task
+            res = event_data.get("res", {}) or {}
+            item_val = res.get("item", "")
+            item_str = json.dumps(item_val).lower() if not isinstance(item_val, str) else item_val.lower()
+            t_name = str(event_data.get("task", "")).lower()
+            if "sonarqube" in t_name and ("sonarqube" in item_str or "sonar" in item_str):
+                _advance_steps_to(db, task, "build_tools", "Installing Harbor container registry via Helm.")
+                emit_event({"type": "step", "step": "build_tools", "status": "Running", "task": "Harbor Helm install"})
 
         elif ev_type == "runner_on_failed":
             t_name = event_data.get("task", "Ansible task")
             res = event_data.get("res", {}) or {}
             msg = sanitize_log_line(str(res.get("msg") or "Task execution failed"))
-            step_key = map_ansible_task_to_step(t_name)
+            step_key = map_ansible_task_to_step(t_name) or task.current_step
             _update_step(db, task, step_key, "Failed", msg)
             emit_event({"type": "step", "step": step_key, "status": "Failed", "error": msg})
 
         db.commit()
         return True
-
-    _update_step(db, task, "infrastructure_validation", "Completed", "Validated provider inventory and playbook.")
-    db.commit()
 
     runner = ansible_runner.run(
         private_data_dir=str(private_data_dir),
@@ -253,14 +282,15 @@ def run_ansible_provisioning(
 
     # Mark remaining Ansible-managed steps completed before bootstrap validation
     for step_key in [
+        "infrastructure_validation",
         "namespace_preparation",
-        "jenkins_installation",
-        "jenkins_plugins",
-        "build_tools",
+        "sonarqube_database",
         "sonarqube_integration",
-        "nexus_integration",
+        "build_tools",
         "argocd_installation",
+        "nexus_integration",
         "api_credentials",
+        "jenkins_installation",
     ]:
         _complete_if_not_failed(db, task, step_key)
     db.commit()
@@ -270,31 +300,45 @@ def run_ansible_provisioning(
 
 def _update_step(db: Session, task: ProvisioningTask, step_key: str, step_status: str, message: Optional[str] = None) -> None:
     now_iso = datetime.now(timezone.utc).isoformat()
-    steps = list(task.steps_json or [])
+    steps = [dict(s) for s in (task.steps_json or [])]
     for s in steps:
         if s["key"] == step_key:
             s["status"] = step_status
             if step_status == "Running" and not s.get("started_at"):
                 s["started_at"] = now_iso
             if step_status in ("Completed", "Failed"):
+                if not s.get("started_at"):
+                    s["started_at"] = now_iso
                 s["completed_at"] = now_iso
             if message:
                 s["message"] = message
     task.steps_json = steps
+    flag_modified(task, "steps_json")
     task.current_step = step_key
     db.add(task)
 
 
 def _advance_steps_to(db: Session, task: ProvisioningTask, target_key: str, message: Optional[str] = None) -> None:
+    current_idx = STEP_ORDER.get(task.current_step, 0)
+    target_idx = STEP_ORDER.get(target_key, -1)
+    if target_idx < 0:
+        return
+    # Never regress linearly if an earlier keyword matches a later sub-task
+    if target_idx < current_idx:
+        if message:
+            _update_step(db, task, task.current_step, "Running", message)
+        return
+
     now_iso = datetime.now(timezone.utc).isoformat()
-    steps = list(task.steps_json or [])
+    steps = [dict(s) for s in (task.steps_json or [])]
     seen_target = False
     for s in steps:
         if s["key"] == target_key:
             seen_target = True
-            if s["status"] == "Pending":
+            if s["status"] in ("Pending", "Running"):
                 s["status"] = "Running"
-                s["started_at"] = now_iso
+                if not s.get("started_at"):
+                    s["started_at"] = now_iso
             if message:
                 s["message"] = message
         elif not seen_target and s["status"] in ("Pending", "Running"):
@@ -303,13 +347,14 @@ def _advance_steps_to(db: Session, task: ProvisioningTask, target_key: str, mess
                 s["started_at"] = now_iso
             s["completed_at"] = now_iso
     task.steps_json = steps
+    flag_modified(task, "steps_json")
     task.current_step = target_key
     db.add(task)
 
 
 def _complete_if_not_failed(db: Session, task: ProvisioningTask, step_key: str) -> None:
     now_iso = datetime.now(timezone.utc).isoformat()
-    steps = list(task.steps_json or [])
+    steps = [dict(s) for s in (task.steps_json or [])]
     for s in steps:
         if s["key"] == step_key and s["status"] in ("Pending", "Running"):
             s["status"] = "Completed"
@@ -317,4 +362,6 @@ def _complete_if_not_failed(db: Session, task: ProvisioningTask, step_key: str) 
                 s["started_at"] = now_iso
             s["completed_at"] = now_iso
     task.steps_json = steps
+    flag_modified(task, "steps_json")
     db.add(task)
+

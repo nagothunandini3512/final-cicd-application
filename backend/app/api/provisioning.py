@@ -47,20 +47,29 @@ async def stream_provisioning_events(
     # Verify authorization first
     initial_snapshot = get_provisioning_task_for_user(db, task_id, current_user)
 
+    def _sig(snap: ProvisioningTaskResponse):
+        return (
+            snap.status,
+            snap.current_step,
+            len(snap.sanitized_logs or ""),
+            tuple((s.key, s.status, s.message) for s in (snap.steps or [])),
+        )
+
     async def event_generator():
         yield f"data: {json.dumps({'type': 'snapshot', 'task': initial_snapshot.model_dump(mode='json')})}\n\n"
         if initial_snapshot.status in ("COMPLETED", "FAILED"):
             return
 
-        last_sig = (initial_snapshot.status, initial_snapshot.current_step, len(initial_snapshot.sanitized_logs))
+        last_sig = _sig(initial_snapshot)
         for _ in range(1800):  # up to ~30 min
             if await request.is_disconnected():
                 break
             await asyncio.sleep(1.5)
             poll_db = SessionLocal()
             try:
+                poll_db.expire_all()
                 snap = get_provisioning_task_for_user(poll_db, task_id, current_user)
-                sig = (snap.status, snap.current_step, len(snap.sanitized_logs))
+                sig = _sig(snap)
                 if sig != last_sig:
                     last_sig = sig
                     yield f"data: {json.dumps({'type': 'snapshot', 'task': snap.model_dump(mode='json')})}\n\n"
@@ -76,3 +85,4 @@ async def stream_provisioning_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+

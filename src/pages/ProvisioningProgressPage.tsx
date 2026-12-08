@@ -49,14 +49,33 @@ export const ProvisioningProgressPage: React.FC = () => {
   useEffect(() => {
     if (!taskId) return;
     let active = true;
+    let terminal = false;
 
-    apiRequest<ProvisioningTaskData>(`/api/provisioning/${taskId}`)
-      .then((snap) => {
-        if (active) setTask(snap);
-      })
-      .catch((err: any) => {
-        if (active) setError(err?.detail || err?.message || 'Unable to load provisioning status.');
-      });
+    const fetchLatest = async () => {
+      try {
+        const snap = await apiRequest<ProvisioningTaskData>(`/api/provisioning/${taskId}`);
+        if (!active) return;
+        setTask(snap);
+        if (snap.status === 'COMPLETED' || snap.status === 'FAILED') {
+          terminal = true;
+          if (snap.status === 'COMPLETED') {
+            refreshSession();
+          }
+        }
+      } catch (err: any) {
+        if (active) {
+          setError(err?.detail || err?.message || 'Unable to load provisioning status.');
+        }
+      }
+    };
+
+    void fetchLatest();
+
+    const pollTimer = window.setInterval(() => {
+      if (!terminal) {
+        void fetchLatest();
+      }
+    }, 3000);
 
     const stopSse = streamSseEvents(
       `/api/provisioning/${taskId}/events`,
@@ -64,18 +83,22 @@ export const ProvisioningProgressPage: React.FC = () => {
         if (!active) return;
         if (ev?.type === 'snapshot' && ev?.task) {
           setTask(ev.task);
-          if (ev.task.status === 'COMPLETED') {
-            refreshSession();
+          if (ev.task.status === 'COMPLETED' || ev.task.status === 'FAILED') {
+            terminal = true;
+            if (ev.task.status === 'COMPLETED') {
+              refreshSession();
+            }
           }
         }
       },
       (sseErr) => {
-        if (active) setError(sseErr.message);
+        if (active && !terminal) setError(sseErr.message);
       }
     );
 
     return () => {
       active = false;
+      window.clearInterval(pollTimer);
       stopSse();
     };
   }, [taskId, refreshSession]);
@@ -255,3 +278,4 @@ export const ProvisioningProgressPage: React.FC = () => {
     </div>
   );
 };
+
